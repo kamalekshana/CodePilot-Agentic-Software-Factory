@@ -1,5 +1,5 @@
-
 import json
+import re
 
 from core.base_agent import BaseAgent
 from core.llm_client import LLMClient
@@ -31,11 +31,11 @@ Analyse the supplied source code and actual test failure information.
 Your responsibilities:
 1. Identify the exact file responsible for the failure.
 2. Explain the likely root cause using the supplied evidence.
-3. Provide precise correction instructions.
+3. Provide precise, concise correction instructions.
 4. Identify the related failing test.
 5. Assign high, medium, or low priority.
 
-Return ONLY valid JSON using this structure:
+Return ONLY a single valid JSON object (NOT a list) using this structure:
 
 {
   "filename": "example.py",
@@ -47,12 +47,35 @@ Return ONLY valid JSON using this structure:
 }
 
 Rules:
+- Return a single JSON object `{...}`, never a JSON array `[...]`.
+- Keep every JSON string concise (1-3 sentences) so the JSON completes cleanly.
 - Do not invent test results or error messages.
 - Do not claim that a correction has been applied.
 - Use the exact filename supplied in the project context.
-- Do not return Markdown code fences.
+- Do not return Markdown code fences or commentary outside the JSON object.
 - If the evidence is insufficient, explain that in the root_cause.
 """
+
+    @staticmethod
+    def _extract_json_object(raw_text: str) -> dict:
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+            cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+        parsed = None
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if match:
+                parsed = json.loads(match.group(0))
+            else:
+                raise
+
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            return parsed[0]
+        return parsed
 
     def create_fix_task(
         self,
@@ -73,32 +96,31 @@ Rules:
             if not test_report or not test_report.strip():
                 raise ValueError("Test report cannot be empty.")
 
+            trimmed_source = source_code.strip()[:4000]
+            trimmed_report = test_report.strip()[-2000:]
+            trimmed_details = (error_details or "None supplied").strip()[-2000:]
+
             prompt = f"""
 FAILED FILE:
 {filename}
 
 SOURCE CODE:
-{source_code}
+{trimmed_source}
 
 TEST REPORT:
-{test_report}
+{trimmed_report}
 
 ADDITIONAL ERROR DETAILS:
-{error_details or "None supplied"}
+{trimmed_details}
 
-Analyse this failure and create one structured correction task.
+Analyse this failure and create one concise, valid JSON object correction task.
 """
 
             response = self.run(prompt)
+            data = self._extract_json_object(response)
+            if isinstance(data, dict) and not data.get("filename"):
+                data["filename"] = filename
 
-            # Handle accidental Markdown fences.
-            cleaned = response.strip()
-            if cleaned.startswith("```"):
-                cleaned = cleaned.split("\n", 1)[-1]
-                if cleaned.endswith("```"):
-                    cleaned = cleaned[:-3].strip()
-
-            data = json.loads(cleaned)
             fix_task = FixTask.model_validate(data)
 
             return AgentResponse(

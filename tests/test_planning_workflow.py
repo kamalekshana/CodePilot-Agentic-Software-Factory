@@ -110,3 +110,101 @@ def test_pipeline_rejects_empty_agent_output(tmp_path):
 
     with pytest.raises(ValueError, match="Requirements Agent"):
         workflow.run("Demo", "Build an application.")
+
+def test_pipeline_resumes_after_failure_without_repeating_completed_stage(
+    tmp_path,
+):
+    class CountingRequirementsAgent(FakeRequirementsAgent):
+        def __init__(self):
+            self.calls = 0
+
+        def analyze_requirements(self, user_request):
+            self.calls += 1
+            return super().analyze_requirements(user_request)
+
+    class FailingOnceArchitectAgent(FakeArchitectAgent):
+        def __init__(self):
+            self.architecture_calls = 0
+
+        def generate_architecture(self, requirements):
+            self.architecture_calls += 1
+
+            if self.architecture_calls == 1:
+                raise RuntimeError("Simulated architecture failure")
+
+            return super().generate_architecture(requirements)
+
+    requirements_agent = CountingRequirementsAgent()
+    architect_agent = FailingOnceArchitectAgent()
+
+    workflow = PlanningWorkflow(
+        requirements_agent=requirements_agent,
+        architect_agent=architect_agent,
+        planner_agent=FakePlannerAgent(),
+        workspace_dir=tmp_path,
+    )
+
+    project_name = "Resume Test"
+    user_request = "Build a task management application."
+
+    # First run: requirements succeed, architecture fails.
+    with pytest.raises(RuntimeError, match="Architect Agent"):
+        workflow.run(project_name, user_request)
+
+    assert requirements_agent.calls == 1
+
+    # Second run: reuse completed requirements and retry architecture.
+    result = workflow.run(project_name, user_request)
+
+    assert requirements_agent.calls == 1
+    assert architect_agent.architecture_calls == 2
+    assert "task management application" in result["requirements"]
+
+    manifest_path = (
+        tmp_path / "Resume_Test" / "planning_manifest.json"
+    )
+    assert manifest_path.exists()
+
+
+def test_pipeline_does_not_reuse_artifacts_for_changed_request(tmp_path):
+    class CountingRequirementsAgent(FakeRequirementsAgent):
+        def __init__(self):
+            self.requests = []
+
+        def analyze_requirements(self, user_request):
+            self.requests.append(user_request)
+            return super().analyze_requirements(user_request)
+
+    class FailingOnceArchitectAgent(FakeArchitectAgent):
+        def __init__(self):
+            self.fail = True
+
+        def generate_architecture(self, requirements):
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("Simulated architecture failure")
+
+            return super().generate_architecture(requirements)
+
+    requirements_agent = CountingRequirementsAgent()
+
+    workflow = PlanningWorkflow(
+        requirements_agent=requirements_agent,
+        architect_agent=FailingOnceArchitectAgent(),
+        planner_agent=FakePlannerAgent(),
+        workspace_dir=tmp_path,
+    )
+
+    with pytest.raises(RuntimeError, match="Architect Agent"):
+        workflow.run(
+            "Changed Request Test",
+            "Build a calculator application.",
+        )
+
+    result = workflow.run(
+        "Changed Request Test",
+        "Build an inventory management application.",
+    )
+
+    assert len(requirements_agent.requests) == 2
+    assert "inventory management application" in result["requirements"]

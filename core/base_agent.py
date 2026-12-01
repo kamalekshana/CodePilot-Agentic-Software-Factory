@@ -1,4 +1,3 @@
-
 from abc import ABC, abstractmethod
 
 from core.llm_client import LLMClient
@@ -35,7 +34,11 @@ class BaseAgent(ABC):
         """Each specialized agent must define its own system prompt."""
         pass
 
-    def execute(self, task_input: str) -> AgentResponse:
+    def execute(
+        self,
+        task_input: str,
+        max_tokens: int | None = None,
+    ) -> AgentResponse:
         """Execute a task and return a standardized response."""
 
         if not isinstance(task_input, str) or not task_input.strip():
@@ -47,10 +50,17 @@ class BaseAgent(ABC):
             if not isinstance(prompt, str) or not prompt.strip():
                 raise ValueError("Agent system prompt cannot be empty.")
 
-            result = self.llm_client.generate_response(
-                system_prompt=prompt,
-                user_prompt=task_input,
-            )
+            if max_tokens is not None:
+                result = self.llm_client.generate_response(
+                    system_prompt=prompt,
+                    user_prompt=task_input,
+                    max_tokens=max_tokens,
+                )
+            else:
+                result = self.llm_client.generate_response(
+                    system_prompt=prompt,
+                    user_prompt=task_input,
+                )
 
             if not isinstance(result, str) or not result.strip():
                 raise RuntimeError("The LLM returned an empty response.")
@@ -68,10 +78,14 @@ class BaseAgent(ABC):
                 error=f"{type(error).__name__}: {error}",
             )
 
-    def run(self, task_input: str) -> str:
+    def run(
+        self,
+        task_input: str,
+        max_tokens: int | None = None,
+    ) -> str:
         """Execute a task and return its plain-text output."""
 
-        response = self.execute(task_input)
+        response = self.execute(task_input, max_tokens=max_tokens)
 
         if response.status == AgentStatus.FAILED:
             raise RuntimeError(response.error)

@@ -32,7 +32,7 @@ requirements and architecture documents.
 RULES:
 1. Treat supplied documents as the source of truth.
 2. Do not invent confirmed features or requirements.
-3. Mark recommended implementation decisions as recommendations.
+3. Mark recommendations clearly.
 4. Break the project into clear, actionable development tasks.
 5. Give every task a unique ID such as TASK-001.
 6. Assign priority: high, medium, or low.
@@ -42,27 +42,33 @@ RULES:
 10. Ensure execution_order respects all dependencies.
 11. Include every task exactly once in execution_order.
 12. Do not create circular dependencies.
-13. Before returning JSON, compare all task IDs against
-    execution_order.
-14. Verify that both lists contain exactly the same task IDs.
-15. Verify that every dependency appears before its dependent task.
+13. Every task that creates or modifies Python code MUST specify
+    its exact relative target file path ending in .py.
+14. Put the target path explicitly in the task description,
+    for example: Target file: calculator/operations.py
+15. Do not use absolute paths or paths containing .. .
+16. A task that creates multiple files must list each file path.
+17. Do not assign the same file to unrelated tasks unless
+    a dependency makes the sequence explicit.
+18. Do not create a separate task for tests unless required
+    by the supplied requirements.
 
 OUTPUT:
-Return ONLY valid JSON.
+Return ONLY valid JSON using this structure:
 
-Required structure:
 {
   "project_name": "Project name",
   "summary": "Implementation plan summary",
   "tasks": [
     {
       "task_id": "TASK-001",
-      "title": "Task title",
-      "description": "Detailed description",
+      "title": "Create calculator/operations.py",
+      "description": "Target file: calculator/operations.py. Implement...",
       "priority": "high",
       "dependencies": [],
       "completion_criteria": [
-        "A clear completion condition"
+        "Target file calculator/operations.py exists.",
+        "Required functions are implemented and validated."
       ]
     }
   ],
@@ -87,7 +93,7 @@ Do not include explanations outside the JSON.
             raise ValueError("Architecture document cannot be empty.")
 
         user_prompt = f"""
-Create the implementation plan using these two documents.
+Create the implementation plan using these documents.
 
 SOFTWARE REQUIREMENTS:
 {requirements.strip()}
@@ -95,12 +101,14 @@ SOFTWARE REQUIREMENTS:
 SYSTEM ARCHITECTURE:
 {architecture.strip()}
 
-IMPORTANT FINAL VALIDATION:
-- Count every task ID in the tasks array.
-- Include every task ID exactly once in execution_order.
-- Do not omit even one task.
+IMPORTANT:
+- Every code-generation task must specify its exact relative .py path.
+- Include the path in its description and completion criteria.
+- Use package paths where appropriate, such as calculator/operations.py.
+- Do not use absolute paths or parent-directory traversal.
+- Make task dependencies explicit.
+- Include every task exactly once in execution_order.
 - Place dependencies before dependent tasks.
-- Do not include unknown task IDs.
 
 Return the complete implementation plan as valid JSON.
 """

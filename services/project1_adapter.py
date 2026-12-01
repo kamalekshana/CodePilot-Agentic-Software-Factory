@@ -1,263 +1,185 @@
-
 import importlib.util
+import os
 import sys
 import threading
 from pathlib import Path
 from types import ModuleType
+from typing import Any, Optional
 
-from core.llm_client import LLMClient
-from core.approval_manager import ApprovalManager
-from config.settings import BASE_DIR
 from services.workspace_manager import WorkspaceManager
-from services.code_executor import CodeExecutor
 
 
 class Project1Adapter:
-    """Adapter connecting Project 1 coding capabilities to Project 2."""
+    """Integrate the read-only Project 1 agent with Project 2's LLM client."""
 
     _import_lock = threading.RLock()
-    _context_lock = threading.RLock()
-
-    BLOCKED_FUNCTIONS = {
-        "build_program",
-        "execute_program",
-        "debug_program",
-    }
 
     def __init__(
         self,
-        llm_client: LLMClient,
-        workspace_manager: WorkspaceManager | None = None,
-        project1_dir: Path | str | None = None,
-        code_executor: CodeExecutor | None = None,
-        approval_manager: ApprovalManager | None = None,
+        llm_client: Any,
+        workspace_manager: Optional[WorkspaceManager] = None,
+        approval_manager: Optional[Any] = None,
     ):
-        if llm_client is None:
-            raise ValueError("A shared LLM client is required.")
-
         self.llm_client = llm_client
         self.workspace_manager = workspace_manager or WorkspaceManager()
-        self.approval_manager = approval_manager or ApprovalManager()
+        # Accepted for compatibility with callers that inject shared approvals.
+        # Approval enforcement remains in Project 2's CodingAgent/CodeExecutor.
+        self.approval_manager = approval_manager
 
-        # Both components share the same approval manager.
-        self.code_executor = code_executor or CodeExecutor(
-            workspace_manager=self.workspace_manager,
-            approval_manager=self.approval_manager,
+        self.project1_path = (
+            Path(__file__).resolve().parent.parent / "vendor" / "CodePilot"
         )
+        self._agent = None
+        self._agent_module = None
+        self._llm_module = None
+        self._tools_module = None
 
-        self.project1_dir = Path(
-            project1_dir or BASE_DIR / "vendor" / "CodePilot"
-        ).resolve()
+    def _load_module(self, module_name: str, file_path: Path) -> ModuleType:
+        """Load a Project 1 module from its source file."""
+        if not file_path.is_file():
+            raise FileNotFoundError(f"Project 1 module not found: {file_path}")
 
-        if not self.project1_dir.is_dir():
-            raise FileNotFoundError(
-                f"Project 1 source directory not found: {self.project1_dir}"
-            )
-
-        agent_path = self.project1_dir / "agent.py"
-        llm_path = self.project1_dir / "llm.py"
-        tools_path = self.project1_dir / "tools.py"
-
-        for path in (agent_path, llm_path, tools_path):
-            if not path.is_file():
-                raise FileNotFoundError(
-                    f"Required Project 1 source file not found: {path}"
-                )
-
-        self.agent = self._load_agent(agent_path, llm_path, tools_path)
-        self._verify_agent_api()
-
-    def _load_module(
-        self,
-        module_name: str,
-        module_path: Path,
-    ) -> ModuleType:
-        spec = importlib.util.spec_from_file_location(
-            module_name,
-            module_path,
-        )
-
+        spec = importlib.util.spec_from_file_location(module_name, str(file_path))
         if spec is None or spec.loader is None:
-            raise ImportError(
-                f"Unable to load Project 1 module: {module_path}"
-            )
+            raise ImportError(f"Unable to load Project 1 module: {module_name}")
 
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
-
-        try:
-            spec.loader.exec_module(module)
-        except Exception:
-            sys.modules.pop(module_name, None)
-            raise
-
+        spec.loader.exec_module(module)
         return module
 
-    def _load_agent(
-        self,
-        agent_path: Path,
-        llm_path: Path,
-        tools_path: Path,
-    ) -> ModuleType:
+    def _load_agent(self):
+        """Load Project 1 and redirect its model calls through Project 2."""
+        if self._agent is not None:
+            return self._agent
+
         with self._import_lock:
-            saved_modules = {
-                name: sys.modules.get(name)
-                for name in ("llm", "tools")
-            }
+            if self._agent is not None:
+                return self._agent
+
+            agent_path = self.project1_path / "agent.py"
+            llm_path = self.project1_path / "llm.py"
+            tools_path = self.project1_path / "tools.py"
+            if not agent_path.is_file():
+                raise FileNotFoundError(f"Project 1 agent.py not found: {agent_path}")
+
+            module_names = ("llm", "tools", "agent")
+            saved_modules = {name: sys.modules.get(name) for name in module_names}
+            had_key = "OPENROUTER_API_KEY" in os.environ
+            original_key = os.environ.get("OPENROUTER_API_KEY")
 
             try:
-                llm_module = self._load_module("llm", llm_path)
-                self._load_module("tools", tools_path)
-                llm_module.ask_model = self._ask_model_bridge
+                # Project 1 validates this variable during import. Its provider
+                # is bypassed because ask_model is replaced immediately below.
+                os.environ["OPENROUTER_API_KEY"] = "project1-bridge-disabled"
 
-                return self._load_module(
-                    "codepilot_project1_agent",
-                    agent_path,
-                )
+                self._llm_module = self._load_module("llm", llm_path)
+                self._llm_module.ask_model = self._ask_model_bridge
 
+                if tools_path.is_file():
+                    self._tools_module = self._load_module("tools", tools_path)
+
+                self._agent_module = self._load_module("agent", agent_path)
+
+                # Project 2 supplies the task context. Prevent Project 1 from
+                # adding a second, unrelated repository context to each call.
+                if hasattr(self._agent_module, "read_project_context"):
+                    self._agent_module.read_project_context = (
+                        lambda max_files=10: "Context supplied by Project 2."
+                    )
+
+                self._agent = self._agent_module
+                return self._agent
             finally:
-                for name, previous in saved_modules.items():
-                    if previous is None:
+                if had_key:
+                    os.environ["OPENROUTER_API_KEY"] = original_key
+                else:
+                    os.environ.pop("OPENROUTER_API_KEY", None)
+
+                for name, previous_module in saved_modules.items():
+                    if previous_module is None:
                         sys.modules.pop(name, None)
                     else:
-                        sys.modules[name] = previous
+                        sys.modules[name] = previous_module
 
-    def _ask_model_bridge(self, prompt: str) -> str:
-        return self.llm_client.generate_response(
-            system_prompt=(
-                "You are CodePilot, an expert software engineering "
-                "and Python coding assistant. Never claim that code "
-                "was saved or executed."
-            ),
-            user_prompt=prompt,
-            temperature=0.2,
-            max_tokens=8000,
+    def _ask_model_bridge(self, prompt: str, *args, **kwargs) -> str:
+        """Route Project 1 LLM requests to Project 2's shared LLM client."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Model prompt cannot be empty.")
+
+        system_prompt = (
+            "You are an expert software engineering assistant. "
+            "Generate accurate, syntactically valid Python code when requested. "
+            "Follow the user's instructions carefully."
         )
 
-    def _verify_agent_api(self):
-        for name in ("generate_code", "analyse_error", "fix_code"):
-            if not callable(getattr(self.agent, name, None)):
-                raise ImportError(f"Project 1 API is missing: {name}")
+        print("\n========== LLM PROMPT DIAGNOSTIC ==========")
+        print(f"System prompt characters: {len(system_prompt):,}")
+        print(f"User prompt characters: {len(prompt):,}")
+        print(f"Combined characters: {len(system_prompt) + len(prompt):,}")
+        print(f"Approximate input tokens (characters / 4): {(len(system_prompt) + len(prompt)) // 4:,}")
+        print("Completion token allowance: 8192")
+        print("==========================================\n")
 
-        for name in self.BLOCKED_FUNCTIONS:
-            if not callable(getattr(self.agent, name, None)):
-                raise ImportError(
-                    f"Expected Project 1 function not found: {name}"
-                )
+        response = self.llm_client.generate_response(
+            system_prompt=system_prompt,
+            user_prompt=prompt,
+            max_tokens=8192,
+        )
+        if not response:
+            raise RuntimeError("The shared LLM client returned an empty response.")
+        return str(response).strip()
 
-    def _validate_workspace(self, workspace: Path | str) -> Path:
-        return self.workspace_manager._resolve_project_dir(workspace)
+    def verify_project1(self) -> bool:
+        """Check that the required Project 1 source files exist."""
+        return (
+            (self.project1_path / "agent.py").is_file()
+            and (self.project1_path / "llm.py").is_file()
+        )
 
-    def generate_code(self, task: str, workspace: Path | str) -> str:
+    def generate_code(self, task: str, project_dir: Optional[str] = None) -> str:
+        """Generate code through Project 1; Project 2 manages file writes."""
         if not isinstance(task, str) or not task.strip():
             raise ValueError("Coding task cannot be empty.")
 
-        project_dir = self._validate_workspace(workspace)
+        agent = self._load_agent()
+        if not callable(getattr(agent, "generate_code", None)):
+            raise AttributeError("Project 1 agent does not expose generate_code().")
 
-        with self._context_lock:
-            original_reader = self.agent.read_project_context
-
-            try:
-                self.agent.read_project_context = (
-                    lambda max_files=10:
-                    self.workspace_manager.get_project_context(
-                        project_dir,
-                        max_files=max_files,
-                    )
-                )
-
-                generated_code = self.agent.generate_code(task)
-
-            finally:
-                self.agent.read_project_context = original_reader
-
-        if not isinstance(generated_code, str) or not generated_code.strip():
-            raise RuntimeError("Project 1 returned empty generated code.")
-
-        return self._strip_code_fences(generated_code)
+        result = agent.generate_code(task)
+        if not isinstance(result, str):
+            raise TypeError("Project 1 generate_code() must return a string.")
+        return self._clean_code(result)
 
     def analyse_error(self, code: str, error_message: str) -> str:
-        if not code.strip() or not error_message.strip():
-            raise ValueError("Code and error message are required.")
-
-        return self.agent.analyse_error(code, error_message)
+        """Use Project 1 to analyse a source-code error."""
+        agent = self._load_agent()
+        if not callable(getattr(agent, "analyse_error", None)):
+            raise AttributeError("Project 1 agent does not expose analyse_error().")
+        result = agent.analyse_error(code, error_message)
+        if result is None:
+            raise RuntimeError("Project 1 returned an empty error analysis.")
+        return str(result)
 
     def fix_code(self, code: str, error_analysis: str) -> str:
-        if not code.strip() or not error_analysis.strip():
-            raise ValueError("Code and error analysis are required.")
-
-        corrected = self.agent.fix_code(code, error_analysis)
-
-        if not isinstance(corrected, str) or not corrected.strip():
-            raise RuntimeError("Project 1 returned empty corrected code.")
-
-        return self._strip_code_fences(corrected)
-
-    def fix_errors(
-        self,
-        error_report: dict,
-        workspace: Path | str,
-    ) -> str:
-        """Correct a workspace file using Project 1 debugging functions."""
-
-        if not isinstance(error_report, dict):
-            raise ValueError("Error report must be a dictionary.")
-
-        filename = error_report.get("filename")
-        error_message = error_report.get("error")
-
-        if not isinstance(filename, str) or not filename.strip():
-            raise ValueError("Error report must contain a filename.")
-
-        if not isinstance(error_message, str) or not error_message.strip():
-            raise ValueError("Error report must contain an error message.")
-
-        project_dir = self._validate_workspace(workspace)
-        code = self.workspace_manager.read_file(project_dir, filename)
-
-        analysis = self.analyse_error(code, error_message)
-        corrected = self.fix_code(code, analysis)
-
-        self.workspace_manager.validate_python_code(corrected)
-
-        self.workspace_manager.write_file(
-            project_dir,
-            filename,
-            corrected,
-            overwrite=True,
-        )
-
-        return corrected
-
-    def execute_code(
-        self,
-        workspace: Path | str,
-        filename: str,
-        approval_id: str,
-    ):
-        """Execute workspace code after explicit approval."""
-
-        project_dir = self._validate_workspace(workspace)
-
-        if not self.approval_manager.is_approved(approval_id):
-            raise PermissionError(
-                "Code execution has not been approved."
-            )
-
-        return self.code_executor.execute_file(
-            project_dir,
-            filename,
-            approval_id=approval_id,
-        )
+        """Use Project 1 to propose corrected source code."""
+        agent = self._load_agent()
+        if not callable(getattr(agent, "fix_code", None)):
+            raise AttributeError("Project 1 agent does not expose fix_code().")
+        result = agent.fix_code(code, error_analysis)
+        if not isinstance(result, str):
+            raise TypeError("Project 1 fix_code() must return a string.")
+        return self._clean_code(result)
 
     @staticmethod
-    def _strip_code_fences(code: str) -> str:
-        lines = code.strip().splitlines()
-
-        if lines and lines[0].strip().startswith("```"):
-            lines = lines[1:]
-
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-
-        return "\n".join(lines).strip()
+    def _clean_code(code: str) -> str:
+        """Remove optional Markdown fences from generated code."""
+        code = code.strip()
+        if code.startswith("```"):
+            lines = code.splitlines()
+            if lines:
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            code = "\n".join(lines)
+        return code.strip()

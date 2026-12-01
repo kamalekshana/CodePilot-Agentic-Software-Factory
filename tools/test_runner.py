@@ -1,4 +1,3 @@
-
 """Approved pytest execution for generated CodePilot workspaces."""
 
 import re
@@ -226,7 +225,8 @@ class TestRunner:
 
             if completed.returncode == 0:
                 status = "passed"
-            elif completed.returncode == 1:
+            elif completed.returncode in (1, 2):
+                # Exit code 1 = test failures; exit code 2 = collection/import/syntax errors
                 status = "failed"
             elif completed.returncode == 5:
                 status = "no_tests"

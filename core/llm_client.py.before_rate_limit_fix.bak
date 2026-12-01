@@ -1,0 +1,103 @@
+
+from openai import OpenAI
+
+from config.settings import (
+    GROQ_API_KEY,
+    GROQ_BASE_URL,
+    GROQ_MODEL,
+)
+
+# Backward compatibility with the existing CodePilot test suite.
+# These aliases now point to Groq configuration.
+OPENROUTER_API_KEY = GROQ_API_KEY
+OPENROUTER_MODEL = GROQ_MODEL
+OPENROUTER_BASE_URL = GROQ_BASE_URL
+
+
+class LLMClient:
+    """Shared Groq AI client for all specialized CodePilot agents."""
+
+    def __init__(self):
+        # Use the compatibility names so existing tests continue to work.
+        if not OPENROUTER_API_KEY:
+            raise ValueError(
+                "OPENROUTER_API_KEY is missing. "
+                "Configure GROQ_API_KEY in your project .env file."
+            )
+
+        self.client = OpenAI(
+            api_key=OPENROUTER_API_KEY,
+            base_url=OPENROUTER_BASE_URL,
+            timeout=120.0,
+            max_retries=0,
+        )
+
+        self.model = OPENROUTER_MODEL
+
+    def generate_response(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.2,
+        max_tokens: int = 8192,
+    ) -> str:
+        """Generate a response using Groq."""
+
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=temperature,
+                max_completion_tokens=max_tokens,
+            )
+
+            if not response.choices:
+                raise RuntimeError(
+                    f"The AI model {self.model} returned no response choices."
+                )
+
+            choice = response.choices[0]
+            content = choice.message.content
+
+            if getattr(choice, "finish_reason", None) == "length":
+                usage = getattr(response, "usage", None)
+                completion_tokens = (
+                    getattr(usage, "completion_tokens", "unknown")
+                    if usage else "unknown"
+                )
+
+                raise RuntimeError(
+                    "The AI response was truncated.\n"
+                    f"Model: {self.model}\n"
+                    f"Requested max_tokens: {max_tokens}\n"
+                    f"Completion tokens: {completion_tokens}\n"
+                    f"Response ID: {getattr(response, 'id', 'unknown')}"
+                )
+
+            if isinstance(content, list):
+                content = "".join(
+                    item.text
+                    for item in content
+                    if getattr(item, "text", None)
+                )
+
+            if not isinstance(content, str) or not content.strip():
+                raise RuntimeError(
+                    f"The AI model {self.model} returned no usable text. "
+                    f"Finish reason: "
+                    f"{getattr(choice, 'finish_reason', None)}."
+                )
+
+            return content.strip()
+
+        except Exception as error:
+            if isinstance(error, RuntimeError):
+                raise
+
+            raise RuntimeError(
+                f"Groq LLM request failed: "
+                f"{type(error).__name__}: {error}"
+            ) from error

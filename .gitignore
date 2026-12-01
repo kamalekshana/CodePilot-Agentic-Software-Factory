@@ -57,3 +57,12 @@ workspace_save_demo.py
 # Generated reports (keep the placeholder)
 /reports/*
 !/reports/.gitkeep
+# Local source backups and one-time patch scripts
+*.day5-backup
+*.regression-backup
+services/planning_workflow_backup.py
+apply_day5_package_fix.py
+apply_day5_regression_fix.py
+
+# Generated documentation-agent test workspace
+/workspace_test_docs/

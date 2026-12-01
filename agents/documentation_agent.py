@@ -21,16 +21,17 @@ class DocumentationAgent(BaseAgent):
     @property
     def system_prompt(self):
         return """
-        You are CodePilot's Documentation Agent.
+You are CodePilot's Documentation Agent.
 
-        Generate accurate, professional software documentation
-        using actual project files, architecture and test results.
+Generate accurate, professional software documentation
+using actual project files, architecture and test results.
 
-        Never invent features, dependencies, APIs or test results.
-        Never include passwords, API keys, tokens or secrets.
+Never invent features, dependencies, APIs or test results.
+Never include passwords, API keys, tokens or secrets.
+Clearly identify information that cannot be verified.
 
-        Return the requested documentation in valid JSON format.
-        """
+Return the requested documentation in valid JSON format.
+"""
 
     def __init__(self, llm_client, workspace_manager=None):
         super().__init__(
@@ -47,7 +48,7 @@ class DocumentationAgent(BaseAgent):
             workspace_manager or WorkspaceManager()
         )
 
-    def _collect_project_context(self, workspace, max_files=20):
+    def _collect_project_context(self, workspace, max_files=8):
         files = self.workspace_manager.list_files(workspace)
 
         context = {
@@ -55,9 +56,15 @@ class DocumentationAgent(BaseAgent):
             "source_files": {},
         }
 
+        # Source/configuration files only; skip generated reports and
+        # documentation to avoid sending large redundant context.
         supported_extensions = {
-            ".py", ".txt", ".json", ".toml", ".yaml", ".yml"
+            ".py", ".toml", ".yaml", ".yml", ".ini"
         }
+
+        total_chars = 0
+        max_total_chars = 14000
+        max_chars_per_file = 3500
 
         for filename in files:
             if len(context["source_files"]) >= max_files:
@@ -73,7 +80,15 @@ class DocumentationAgent(BaseAgent):
                     workspace,
                     filename,
                 )
-                context["source_files"][filename] = content[:8000]
+
+                remaining = max_total_chars - total_chars
+                if remaining <= 0:
+                    break
+
+                content = content[:min(max_chars_per_file, remaining)]
+
+                context["source_files"][filename] = content
+                total_chars += len(content)
 
             except Exception:
                 continue
@@ -98,7 +113,9 @@ class DocumentationAgent(BaseAgent):
         data = json.loads(text)
 
         if not isinstance(data, dict):
-            raise ValueError("Documentation response must be a JSON object.")
+            raise ValueError(
+                "Documentation response must be a JSON object."
+            )
 
         return data
 
@@ -124,10 +141,10 @@ PROJECT NAME:
 {project_name}
 
 ORIGINAL REQUIREMENTS:
-{requirements or "Not provided"}
+{(requirements or "Not provided")[:2500]}
 
 ARCHITECTURE:
-{architecture or "Not provided"}
+{(architecture or "Not provided")[:2500]}
 
 PROJECT FILE LIST:
 {json.dumps(context["files"], indent=2)}
@@ -136,7 +153,7 @@ ACTUAL SOURCE CODE AND CONFIGURATION:
 {json.dumps(context["source_files"], indent=2)}
 
 TESTING RESULTS:
-{json.dumps(testing_results or {}, indent=2, default=str)}
+{json.dumps(testing_results or {}, indent=2, default=str)[:3000]}
 
 Generate exactly three Markdown documents.
 
@@ -166,7 +183,7 @@ Generate exactly three Markdown documents.
 - Known limitations
 
 RULES:
-- Document only features supported by the supplied files.
+- Document only features supported by supplied files.
 - Do not invent APIs, dependencies or functionality.
 - Clearly identify unverifiable information.
 - Never include passwords, API keys or secrets.
